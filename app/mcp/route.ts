@@ -186,6 +186,23 @@ async function getTickerList() {
   return list;
 }
 
+// 티커가 없는 제출인(국민연금 같은 기관투자자, 비상장사, 펀드)은 company_tickers.json에 없다 —
+// 전에는 이름을 넣으면 오류 없이 빈 목록([])이 와서 '등록되지 않은 곳'으로 읽혔다(2026-12-22 실측: National Pension Service, CIK 1608046).
+// EDGAR 화면의 이름 자동완성 색인(모든 제출인)을 함께 찾는다.
+async function searchFilers(query: string): Promise<{ cik: string; title: string }[]> {
+  const data = await secFetchJson(
+    `https://efts.sec.gov/LATEST/search-index?keysTyped=${encodeURIComponent(query)}`
+  );
+  const hits: any[] = Array.isArray(data?.hits?.hits) ? data.hits.hits : [];
+  return hits
+    .map((h) => ({
+      cik: String(h?._id ?? h?._source?.cik ?? "").replace(/\D/g, ""),
+      title: String(h?._source?.entity ?? "").trim(),
+    }))
+    .filter((x) => x.cik && x.title)
+    .map((x) => ({ cik: pad10(x.cik), title: x.title }));
+}
+
 async function getSubmissions(cik: string) {
   return secFetchJson(`https://data.sec.gov/submissions/CIK${cik}.json`);
 }
@@ -288,14 +305,15 @@ const handler = createMcpHandler(
   async (server) => {
     server.tool(
       "search_company",
-      "회사명 또는 티커로 SEC EDGAR에 등록된 회사를 검색하여 CIK 번호를 찾습니다.",
+      "회사명 또는 티커로 SEC EDGAR에 등록된 회사·제출인을 검색하여 CIK 번호를 찾습니다. " +
+        "티커가 없는 기관투자자(예: National Pension Service, Norges Bank)·비상장사·펀드도 영문 이름으로 찾습니다.",
       {
         query: z.string().describe("회사명 또는 티커 심볼 (예: Apple, AAPL)"),
       },
       async ({ query }) => {
         const list = await getTickerList();
-        const q = query.toLowerCase();
-        const matches = list
+        const q = query.trim().toLowerCase();
+        const matches: any[] = list
           .filter(
             (item) =>
               item.title.toLowerCase().includes(q) ||
@@ -307,6 +325,32 @@ const handler = createMcpHandler(
             ticker: item.ticker,
             title: item.title,
           }));
+        let filerError = "";
+        if (matches.length < 5) {
+          try {
+            const seen = new Set(matches.map((m) => m.cik));
+            for (const f of await searchFilers(query.trim())) {
+              if (seen.has(f.cik) || matches.length >= 10) continue;
+              seen.add(f.cik);
+              const t = list.find((item) => pad10(item.cik_str) === f.cik);
+              matches.push({ cik: f.cik, ticker: t ? t.ticker : null, title: f.title });
+            }
+          } catch (e) {
+            filerError = (e as Error).message;
+          }
+        }
+        if (matches.length === 0) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: filerError
+                  ? `"${query}": 티커 목록에는 없고, 티커 없는 제출인 이름 검색은 실패했습니다(${filerError}). 0건은 '등록되지 않음'을 뜻하지 않습니다 — 다시 부르거나 full_text_search로 찾으세요.`
+                  : `"${query}"로 찾은 회사·제출인이 없습니다(티커 목록과 EDGAR 제출인 이름을 모두 찾음). 영문 등록 이름의 앞부분이나 다른 표기로 다시 찾으세요. 한글 이름은 찾지 못합니다.`,
+              },
+            ],
+          };
+        }
         return {
           content: [{ type: "text", text: JSON.stringify(matches, null, 2) }],
         };
