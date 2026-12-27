@@ -1,5 +1,8 @@
 import { createMcpHandler } from "mcp-handler";
 import { z } from "zod";
+import {
+  normalizeForm, collectFilings, coverageNote, form4XmlUrl, parseForm4, factValues, searchDates,
+} from "../../lib/sec";
 
 const USER_AGENT =
   process.env.SEC_USER_AGENT || "PonyLink IT-Division contact@example.com";
@@ -79,20 +82,19 @@ function stripHtmlInline(s: string): string {
   return (s || "").replace(/<[^>]+>/g, "").replace(/&nbsp;/g, " ").trim();
 }
 
-function xmlTag(xml: string, tag: string): string | null {
-  const re = new RegExp(`<${tag}[^>]*>\\s*(?:<value>)?([^<]*)`, "i");
-  const m = xml.match(re);
-  return m ? m[1].trim() : null;
-}
+const MAX_OCCURRENCES = 30;
 
-// SEC는 2025년경부터 일부 서식 표기를 변경했습니다 (예: "SC 13G/A" -> "SCHEDULE 13G/A").
-// 신구 표기를 동일한 것으로 취급하기 위한 정규화 함수입니다.
-function normalizeForm(form: string): string {
-  return form
-    .trim()
-    .toUpperCase()
-    .replace(/^SCHEDULE\s+/, "SC ")
-    .replace(/\s+/g, " ");
+// 여러 곳에서 나온 키워드의 위치를 고른다. 범위 밖 번호는 첫 위치로 바꿔 주지 않고 알린다.
+function pickOccurrence(occ: number[], n?: number): number {
+  if (n !== undefined && (n < 1 || n > occ.length))
+    throw new Error(`occurrenceIndex ${n}는 없습니다 — 찾은 위치는 1~${occ.length}입니다.`);
+  return occ[(n ?? 1) - 1];
+}
+const occCount = (occ: number[]) => (occ.length >= MAX_OCCURRENCES ? `${occ.length}곳 이상(앞 ${occ.length}곳만 표시)` : `${occ.length}곳`);
+// 발췌가 문서 끝까지가 아니면 얼마나 남았는지 붙인다.
+function snippetFrom(text: string, idx: number, len: number): string {
+  const rest = text.length - (idx + len);
+  return text.slice(idx, idx + len) + (rest > 0 ? `\n\n[발췌 끝 — 뒤에 ${rest.toLocaleString()}자 더 있음. charsAfter를 늘리거나 뒤쪽 키워드로 다시 부르세요]` : "");
 }
 
 function findOccurrences(text: string, keyword: string): number[] {
@@ -100,7 +102,7 @@ function findOccurrences(text: string, keyword: string): number[] {
   const kw = keyword.toLowerCase();
   const indices: number[] = [];
   let pos = 0;
-  while (indices.length < 30) {
+  while (indices.length < MAX_OCCURRENCES) {
     const idx = lower.indexOf(kw, pos);
     if (idx === -1) break;
     indices.push(idx);
@@ -207,33 +209,13 @@ async function getSubmissions(cik: string) {
   return secFetchJson(`https://data.sec.gov/submissions/CIK${cik}.json`);
 }
 
-function buildFilingRows(data: any, paddedCik: string) {
-  const recent = data.filings?.recent;
-  if (!recent) return [];
-  return recent.form.map((form: string, i: number) => {
-    const numericCik = parseInt(paddedCik, 10);
-    const accessionNoDashes = recent.accessionNumber[i].replace(/-/g, "");
-    return {
-      form,
-      filingDate: recent.filingDate[i],
-      // 제출일(filingDate)과 별개인 '보고기준일'. 13F-HR의 분기말 등 기준시점 판단에 필요.
-      reportDate: recent.reportDate?.[i] || null,
-      accessionNumber: recent.accessionNumber[i],
-      primaryDocument: recent.primaryDocument[i],
-      reportUrl: `https://www.sec.gov/Archives/edgar/data/${numericCik}/${accessionNoDashes}/${recent.primaryDocument[i]}`,
-      // 이 공시에 포함된 모든 문서(본문+Exhibit) 목록은 list_filing_documents로 조회.
-      indexUrl: `https://www.sec.gov/Archives/edgar/data/${numericCik}/${accessionNoDashes}/${recent.accessionNumber[i]}-index.htm`,
-    };
-  });
-}
-
 async function fetchFilingDocuments(indexUrl: string): Promise<FilingDocument[]> {
   const html = await secFetchText(indexUrl);
   return parseFilingIndexTable(html);
 }
 
 // ─── 13F-HR 보유내역(INFORMATION TABLE) 파싱 ────────────────────────────────
-// (2026-08-13 추가) 기관투자자의 분기말 미국주식 보유내역. xmlTag()는 여는 태그 뒤
+// (2026-08-13 추가) 기관투자자의 분기말 미국주식 보유내역. 단순 태그 읽기는 여는 태그 뒤
 // 텍스트만 잘라내므로 <votingAuthority><Sole>…</Sole></votingAuthority> 같은 중첩
 // 구조를 못 읽는다. 그래서 여는/닫는 태그 쌍으로 블록 전체를 잡는 별도 헬퍼를 쓴다.
 // 네임스페이스 프리픽스(ns1:infoTable 등)가 붙어 오는 제출인도 있어 함께 허용한다.
@@ -319,12 +301,13 @@ const handler = createMcpHandler(
               item.title.toLowerCase().includes(q) ||
               item.ticker.toLowerCase() === q
           )
-          .slice(0, 10)
           .map((item) => ({
             cik: pad10(item.cik_str),
             ticker: item.ticker,
             title: item.title,
           }));
+        const tickerHits = matches.length;
+        matches.splice(10);
         let filerError = "";
         if (matches.length < 5) {
           try {
@@ -352,7 +335,12 @@ const handler = createMcpHandler(
           };
         }
         return {
-          content: [{ type: "text", text: JSON.stringify(matches, null, 2) }],
+          content: [
+            { type: "text", text: JSON.stringify(matches, null, 2) },
+            ...(tickerHits > 10
+              ? [{ type: "text" as const, text: `이름이 맞는 상장사 ${tickerHits}곳 중 10곳만 표시했습니다. 찾는 회사가 없으면 이름을 더 길게 넣거나 티커로 찾으세요.` }]
+              : []),
+          ],
         };
       }
     );
@@ -377,22 +365,26 @@ const handler = createMcpHandler(
           .number()
           .optional()
           .default(20)
-          .describe("반환할 최대 건수"),
+          .describe("반환할 최대 건수(최신순)"),
+        startdt: z.string().optional().describe("제출일 시작 YYYY-MM-DD"),
+        enddt: z.string().optional().describe("제출일 끝 YYYY-MM-DD"),
       },
-      async ({ cik, formType, limit }) => {
+      async ({ cik, formType, limit, startdt, enddt }) => {
+        searchDates(startdt, enddt); // 날짜 형식 확인
         const paddedCik = pad10(cik);
         const data = await getSubmissions(paddedCik);
-        const rows = buildFilingRows(data, paddedCik);
-        if (rows.length === 0) {
-          return {
-            content: [{ type: "text", text: "공시 데이터를 찾을 수 없습니다." }],
-          };
+        const want = formType ? normalizeForm(formType) : null;
+        const c = await collectFilings(data, paddedCik, secFetchJson, {
+          match: want ? (r) => normalizeForm(r.form) === want : undefined,
+          need: limit, from: startdt, to: enddt,
+        });
+        const filings = c.rows.slice(0, limit);
+        // 서식은 정확히 같은 것만 고르므로, 빠진 정정본(/A) 등이 있으면 알린다
+        const related: Record<string, number> = {};
+        if (want) for (const r of c.seen) {
+          const f = normalizeForm(r.form);
+          if (f !== want && f.replace(/\/A$/, "") === want.replace(/\/A$/, "")) related[r.form] = (related[r.form] || 0) + 1;
         }
-        const filtered = formType
-          ? rows.filter(
-              (r: any) => normalizeForm(r.form) === normalizeForm(formType)
-            )
-          : rows;
         return {
           content: [
             {
@@ -401,7 +393,13 @@ const handler = createMcpHandler(
                 {
                   companyName: data.name,
                   cik: paddedCik,
-                  filings: filtered.slice(0, limit),
+                  matched: c.rows.length,
+                  returned: filings.length,
+                  ...(filings.length ? { filedRangeShown: `${filings[filings.length - 1].filingDate} ~ ${filings[0].filingDate}` } : {}),
+                  ...(c.notSearched ? { notSearchedYet: c.notSearched } : {}),
+                  ...(Object.keys(related).length ? { excludedRelatedForms: related } : {}),
+                  note: coverageNote(c, filings.length, "공시"),
+                  filings,
                 },
                 null,
                 2
@@ -414,62 +412,71 @@ const handler = createMcpHandler(
 
     server.tool(
       "get_company_facts",
-      "CIK 번호로 회사의 XBRL 재무데이터(매출, 순이익 등 US-GAAP 항목)를 조회합니다.",
+      "CIK 번호로 회사의 XBRL 재무데이터(매출, 순이익 등 US-GAAP 항목, IFRS로 보고하는 해외기업은 IFRS 항목)를 조회합니다. " +
+        "10-K·10-Q와 해외기업의 20-F·40-F·6-K 값을 기간 순으로 돌려줍니다.",
       {
         cik: z.string().describe("10자리 CIK 번호 또는 숫자"),
         concept: z
           .string()
           .optional()
           .describe(
-            "특정 US-GAAP 항목명 (예: Revenues, NetIncomeLoss). 생략시 사용 가능한 항목 목록만 반환"
+            "특정 항목명 (예: Revenues, NetIncomeLoss). 생략시 사용 가능한 항목 목록만 반환"
           ),
+        conceptContains: z
+          .string()
+          .optional()
+          .describe("항목 목록에서 이 말이 든 이름만 (예: Revenue). concept을 생략할 때만 쓰임"),
+        limit: z.coerce.number().optional().default(24).describe("반환할 값 개수(최근 기간부터, 기본 24)"),
       },
-      async ({ cik, concept }) => {
+      async ({ cik, concept, conceptContains, limit }) => {
         const paddedCik = pad10(cik);
         const data = await secFetchJson(
           `https://data.sec.gov/api/xbrl/companyfacts/CIK${paddedCik}.json`
         );
-        const gaap = data.facts?.["us-gaap"];
+        const taxonomy = ["us-gaap", "ifrs-full"].find((t) => data.facts?.[t]);
+        const gaap = taxonomy ? data.facts[taxonomy] : null;
         if (!gaap) {
           return {
             content: [
-              { type: "text", text: "US-GAAP 재무데이터를 찾을 수 없습니다." },
+              { type: "text", text: `US-GAAP·IFRS 재무데이터를 찾을 수 없습니다(이 제출인의 XBRL 분류: ${Object.keys(data.facts || {}).join(", ") || "없음"}).` },
             ],
           };
         }
         if (!concept) {
+          const all = Object.keys(gaap);
+          const q = (conceptContains || "").toLowerCase();
+          const names = q ? all.filter((n) => n.toLowerCase().includes(q)) : all;
           return {
             content: [
               {
                 type: "text",
-                text: JSON.stringify(
-                  {
-                    companyName: data.entityName,
-                    availableConcepts: Object.keys(gaap).slice(0, 50),
-                  },
-                  null,
-                  2
-                ),
+                text: JSON.stringify({
+                  companyName: data.entityName, taxonomy, totalConcepts: all.length,
+                  ...(q ? { matched: names.length } : {}),
+                  availableConcepts: names.join(", "),
+                }, null, 2),
               },
             ],
           };
         }
         const conceptData = gaap[concept];
         if (!conceptData) {
+          const near = Object.keys(gaap).filter((n) => n.toLowerCase().includes(concept.toLowerCase())).slice(0, 15);
           return {
             content: [
               {
                 type: "text",
-                text: `'${concept}' 항목을 찾을 수 없습니다. concept 파라미터 없이 다시 조회해서 사용 가능한 항목명을 확인하세요.`,
+                text: `이 회사는 '${concept}' 항목(${taxonomy})으로 보고하지 않았습니다. ${near.length ? `비슷한 이름: ${near.join(", ")}. ` : ""}회사마다 쓰는 항목명이 다르니(예: 매출 = Revenues 또는 RevenueFromContractWithCustomerExcludingAssessedTax) conceptContains로 찾아 다시 부르세요.`,
               },
             ],
           };
         }
         const units = conceptData.units;
-        const unitKey = Object.keys(units)[0];
-        const values = units[unitKey]
-          .filter((v: any) => v.form === "10-K" || v.form === "10-Q")
-          .slice(-12);
+        const unitKeys = Object.keys(units).sort((a, b) => units[b].length - units[a].length);
+        const unitKey = unitKeys[0];
+        const all = factValues(units[unitKey]);
+        const values = all.slice(-limit);
+        const lastEnd = all.length ? all[all.length - 1].end : null;
         return {
           content: [
             {
@@ -477,8 +484,16 @@ const handler = createMcpHandler(
               text: JSON.stringify(
                 {
                   companyName: data.entityName,
+                  taxonomy,
                   concept,
                   unit: unitKey,
+                  ...(unitKeys.length > 1 ? { otherUnits: unitKeys.slice(1) } : {}),
+                  totalValues: all.length,
+                  returned: values.length,
+                  note:
+                    `기간이 다른 값(분기 3개월·누적·연간)이 섞여 있으니 start·end로 구분하세요. 이 항목의 가장 최근 기간 말은 ${lastEnd || "없음"}입니다 — ` +
+                    `그 뒤 기간이 없으면 회사가 다른 항목명으로 바꿔 보고했을 수 있습니다.` +
+                    (all.length > values.length ? ` 전체 ${all.length}개 중 최근 ${values.length}개만 표시(limit으로 늘림).` : ""),
                   values,
                 },
                 null,
@@ -651,15 +666,14 @@ const handler = createMcpHandler(
               {
                 type: "text",
                 text:
-                  `'${keyword}'가 문서 내 ${occurrences.length}곳에서 발견되었습니다 (목차/본문/부록 등이 섞여있을 수 있음). 아래 미리보기를 보고 원하는 위치의 번호를 occurrenceIndex로 지정해서 다시 호출하세요.\n\n` +
+                  `'${keyword}'가 문서 내 ${occCount(occurrences)}에서 발견되었습니다 (목차/본문/부록 등이 섞여있을 수 있음). 아래 미리보기를 보고 원하는 위치의 번호를 occurrenceIndex로 지정해서 다시 호출하세요.\n\n` +
                   previews.join("\n\n")
               },
             ],
           };
         }
 
-        const chosenIdx = occurrences[(occurrenceIndex ?? 1) - 1] ?? occurrences[0];
-        const snippet = text.slice(chosenIdx, chosenIdx + charsAfter);
+        const snippet = snippetFrom(text, pickOccurrence(occurrences, occurrenceIndex), charsAfter);
         return {
           content: [{ type: "text", text: snippet }],
         };
@@ -668,7 +682,7 @@ const handler = createMcpHandler(
 
     server.tool(
       "get_insider_transactions",
-      "Form 4(임원·주요주주 지분변동보고) 최근 내역을 구조화된 형태로 조회합니다 (거래일, 거래유형, 수량, 단가, 거래후 보유량 포함).",
+      "Form 4(임원·주요주주 지분변동보고) 최근 내역을 거래마다 한 줄씩 조회합니다 (거래일, 거래유형, 취득·처분, 수량, 단가, 거래후 보유량). 보고서 하나에 거래가 여러 개 실리므로 limit은 보고서 건수입니다. 이 회사가 다른 회사 주식을 거래해 낸 보고는 따로 나눠 돌려줍니다.",
       {
         cik: z.string().describe("10자리 CIK 번호 또는 숫자"),
         limit: z.coerce
@@ -682,34 +696,24 @@ const handler = createMcpHandler(
       async ({ cik, limit }) => {
         const paddedCik = pad10(cik);
         const data = await getSubmissions(paddedCik);
-        const rows = buildFilingRows(data, paddedCik).filter(
-          (r: any) => normalizeForm(r.form) === "4"
-        );
-        const targets = rows.slice(0, Math.min(limit, 20));
+        const c = await collectFilings(data, paddedCik, secFetchJson, {
+          match: (r) => ["4", "4/A"].includes(normalizeForm(r.form)),
+          need: Math.min(limit, 20),
+        });
+        const targets = c.rows.slice(0, Math.min(limit, 20));
 
-        const results: any[] = [];
+        const transactions: any[] = [], asOwner: any[] = [], failed: any[] = [];
         for (const row of targets) {
           try {
-            const xmlUrl = row.reportUrl.replace(/xslF345X06\//, "");
-            const xml = await secFetchText(xmlUrl);
-            results.push({
-              filingDate: row.filingDate,
-              reportingOwner: xmlTag(xml, "rptOwnerName"),
-              securityTitle: xmlTag(xml, "securityTitle"),
-              transactionDate: xmlTag(xml, "transactionDate"),
-              transactionCode: xmlTag(xml, "transactionCode"),
-              shares: xmlTag(xml, "transactionShares"),
-              pricePerShare: xmlTag(xml, "transactionPricePerShare"),
-              sharesOwnedAfter: xmlTag(xml, "sharesOwnedFollowingTransaction"),
-              directOrIndirect: xmlTag(xml, "directOrIndirectOwnership"),
-              sourceUrl: row.reportUrl,
-            });
+            const f = parseForm4(await secFetchText(form4XmlUrl(row.reportUrl)));
+            const own = f.issuerCik === paddedCik;
+            const base = {
+              form: row.form, filingDate: row.filingDate, ...(own ? {} : { issuer: f.issuer }), reportingOwner: f.reportingOwner,
+            };
+            const list = f.transactions.length ? f.transactions : [{ kind: "거래 없음(보유 현황만 보고)" }];
+            for (const t of list) (own ? transactions : asOwner).push({ ...base, ...t, sourceUrl: row.reportUrl });
           } catch (e: any) {
-            results.push({
-              filingDate: row.filingDate,
-              error: `원문 파싱 실패: ${e.message}`,
-              sourceUrl: row.reportUrl,
-            });
+            failed.push({ filingDate: row.filingDate, error: `원문 읽기 실패: ${e.message}`, sourceUrl: row.reportUrl });
           }
         }
 
@@ -721,7 +725,13 @@ const handler = createMcpHandler(
                 {
                   companyName: data.name,
                   cik: paddedCik,
-                  transactions: results,
+                  filingsMatched: c.rows.length,
+                  filingsRead: targets.length,
+                  ...(targets.length ? { filedRangeShown: `${targets[targets.length - 1].filingDate} ~ ${targets[0].filingDate}` } : {}),
+                  note: `Form 4 ${c.rows.length}건${c.notSearched ? ` 이상(${c.notSearched.filedTo} 이전 제출분은 찾아보지 않음)` : ""} 중 최신 ${targets.length}건을 읽었습니다. 일부 기간이므로 매매 합계·추세를 전체처럼 쓰지 마세요(한 번에 최대 20건).`,
+                  transactions,
+                  ...(asOwner.length ? { thisCompanyAsOwnerOfOthers: asOwner } : {}),
+                  ...(failed.length ? { failed } : {}),
                 },
                 null,
                 2
@@ -747,19 +757,21 @@ const handler = createMcpHandler(
         startdt: z
           .string()
           .optional()
-          .describe("검색 시작일 YYYY-MM-DD"),
-        enddt: z.string().optional().describe("검색 종료일 YYYY-MM-DD"),
+          .describe("검색 시작일 YYYY-MM-DD (하나만 줘도 됨)"),
+        enddt: z.string().optional().describe("검색 종료일 YYYY-MM-DD (하나만 줘도 됨)"),
+        from: z.coerce.number().int().min(0).optional().default(0).describe("이어 받기: 건너뛸 건수(한 번에 최대 100건 — 100, 200 …)"),
       },
-      async ({ query, forms, startdt, enddt }) => {
+      async ({ query, forms, startdt, enddt, from }) => {
         let url = `https://efts.sec.gov/LATEST/search-index?q=${encodeURIComponent(
           query
         )}`;
         if (forms) url += `&forms=${encodeURIComponent(forms)}`;
-        if (startdt) url += `&startdt=${startdt}`;
-        if (enddt) url += `&enddt=${enddt}`;
+        url += searchDates(startdt, enddt);
+        if (from) url += `&from=${from}`;
 
         const data = await secFetchJson(url);
         const hits = data.hits?.hits || [];
+        const total: number = data.hits?.total?.value ?? hits.length;
         const results = hits.map((h: any) => {
           const src = h._source;
           const cik = (src.ciks && src.ciks[0]) || "";
@@ -782,7 +794,15 @@ const handler = createMcpHandler(
             {
               type: "text",
               text: JSON.stringify(
-                { totalMatches: data.hits?.total?.value ?? results.length, results },
+                {
+                  totalMatches: total,
+                  ...(data.hits?.total?.relation === "gte" ? { totalIsMinimum: true } : {}),
+                  returned: results.length,
+                  ...(from + results.length < total
+                    ? { note: `검색어 관련도 순으로 ${from + 1}~${from + results.length}번째만 표시. 이어 받으려면 from=${from + results.length}. 최신순이 아니므로 최근 동향은 startdt로 기간을 좁히세요.` }
+                    : {}),
+                  results,
+                },
                 null,
                 2
               ),
@@ -807,10 +827,11 @@ const handler = createMcpHandler(
         const paddedCik = pad10(cik);
         const data = await getSubmissions(paddedCik);
         const targetForms = ["SC 13D", "SC 13D/A", "SC 13G", "SC 13G/A"];
-        const rows = buildFilingRows(data, paddedCik).filter((r: any) =>
-          targetForms.includes(normalizeForm(r.form))
-        );
-        const targets = rows.slice(0, Math.min(limit, 15));
+        const c = await collectFilings(data, paddedCik, secFetchJson, {
+          match: (r) => targetForms.includes(normalizeForm(r.form)),
+          need: Math.min(limit, 15),
+        });
+        const targets = c.rows.slice(0, Math.min(limit, 15));
 
         const results: any[] = [];
         for (const row of targets) {
@@ -849,7 +870,16 @@ const handler = createMcpHandler(
             {
               type: "text",
               text: JSON.stringify(
-                { companyName: data.name, cik: paddedCik, filings: results },
+                {
+                  companyName: data.name,
+                  cik: paddedCik,
+                  matched: c.rows.length,
+                  returned: results.length,
+                  note:
+                    `13D/13G ${c.rows.length}건${c.notSearched ? " 이상" : ""} 중 최신 ${results.length}건(한 번에 최대 15건). 여기 없는 주주가 5% 미만이라는 뜻은 아닙니다. ` +
+                    `이 회사가 다른 회사 지분을 보고한 것도 섞이니 발췌의 발행회사(Name of Issuer)가 ${data.name}인지 확인하세요.`,
+                  filings: results,
+                },
                 null,
                 2
               ),
@@ -890,9 +920,10 @@ const handler = createMcpHandler(
       async ({ cik, keyword, occurrenceIndex, charsAfter }) => {
         const paddedCik = pad10(cik);
         const data = await getSubmissions(paddedCik);
-        const rows = buildFilingRows(data, paddedCik).filter(
-          (r: any) => normalizeForm(r.form) === "DEF 14A"
-        );
+        const { rows } = await collectFilings(data, paddedCik, secFetchJson, {
+          match: (r) => normalizeForm(r.form) === "DEF 14A",
+          need: 1,
+        });
         if (rows.length === 0) {
           return {
             content: [
@@ -932,16 +963,14 @@ const handler = createMcpHandler(
               {
                 type: "text",
                 text:
-                  `'${keyword}'가 문서(제출일 ${latest.filingDate}) 내 ${occurrences.length}곳에서 발견되었습니다 (목차/실제 데이터표/동종업계 비교부록 등이 섞여있을 수 있음). 아래 미리보기를 보고 원하는 위치 번호를 occurrenceIndex로 지정해서 다시 호출하세요.\n\n` +
+                  `'${keyword}'가 문서(제출일 ${latest.filingDate}) 내 ${occCount(occurrences)}에서 발견되었습니다 (목차/실제 데이터표/동종업계 비교부록 등이 섞여있을 수 있음). 아래 미리보기를 보고 원하는 위치 번호를 occurrenceIndex로 지정해서 다시 호출하세요.\n\n` +
                   previews.join("\n\n")
               },
             ],
           };
         }
 
-        const chosenIdx =
-          occurrences[(occurrenceIndex ?? 1) - 1] ?? occurrences[0];
-        const snippet = text.slice(chosenIdx, chosenIdx + charsAfter);
+        const snippet = snippetFrom(text, pickOccurrence(occurrences, occurrenceIndex), charsAfter);
         return {
           content: [
             {
@@ -1004,9 +1033,10 @@ const handler = createMcpHandler(
       async ({ cik, limit, filingIndex, consolidate, issuerContains }) => {
         const paddedCik = pad10(cik);
         const data = await getSubmissions(paddedCik);
-        const rows = buildFilingRows(data, paddedCik).filter((r: any) =>
-          normalizeForm(r.form).startsWith("13F-HR")
-        );
+        const { rows } = await collectFilings(data, paddedCik, secFetchJson, {
+          match: (r) => normalizeForm(r.form).startsWith("13F-HR"),
+          need: Math.max(filingIndex, 0) + 1,
+        });
         if (rows.length === 0) {
           return {
             content: [
@@ -1022,7 +1052,14 @@ const handler = createMcpHandler(
           };
         }
 
-        const row = rows[Math.min(Math.max(filingIndex, 0), rows.length - 1)];
+        const row = rows[Math.max(filingIndex, 0)];
+        if (!row) {
+          return {
+            content: [
+              { type: "text", text: `filingIndex ${filingIndex}는 없습니다 — 찾은 13F-HR은 ${rows.length}건(0~${rows.length - 1})이고 가장 오래된 것의 보고기준일은 ${rows[rows.length - 1].reportDate}입니다.` },
+            ],
+          };
+        }
         const docs = await fetchFilingDocuments(row.indexUrl);
         // index 표에는 같은 문서가 XSL 뷰어 경로와 원본 XML 경로로 2번 나온다. 원본을 우선한다.
         const info =
@@ -1077,7 +1114,9 @@ const handler = createMcpHandler(
                   form: row.form,
                   filingDate: row.filingDate,
                   reportPeriod: row.reportDate,
-                  availableFilings: rows.length,
+                  ...(/\/A$/.test(row.form)
+                    ? { amendmentNote: `정정 보고(${row.form})입니다. 일부 종목만 추가한 정정일 수 있으니 같은 보고기준일(${row.reportDate})의 원 보고(filingIndex를 하나 올려 확인)와 함께 보세요.` }
+                    : {}),
                   consolidated: consolidate,
                   totalPositions: items.length,
                   totalValue,
@@ -1085,6 +1124,7 @@ const handler = createMcpHandler(
                     "value는 SEC 규정 개정에 따라 2023년 이후 제출분부터 '달러 단위'로 보고됩니다(그 이전 제출분은 '천달러 단위'). reportPeriod를 확인해 해석하세요.",
                   sourceUrl: xmlUrl,
                   filingIndexUrl: row.indexUrl,
+                  returned: Math.min(items.length, limit),
                   holdings: items.slice(0, limit),
                 },
                 null,

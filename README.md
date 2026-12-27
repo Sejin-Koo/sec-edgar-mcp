@@ -35,14 +35,18 @@
    - claude.ai 설정 > 커넥터 > 사용자 지정 커넥터 추가
    - URL: `https://[배포된 주소]/mcp`
 
-## 제공되는 도구 8개
+## 목록 표시 원칙
+
+목록을 일부만 돌려줄 때는 맞는 건수·표시한 건수·기간과 이어 받는 방법을 함께 돌려준다(`lib/sec.ts`, 시험 `npm test`). SEC 제출 목록은 최근분만 한 번에 오므로 모자라면 옛 파일까지 최대 6개 이어 찾고, 못 본 기간은 `notSearchedYet`으로 알린다.
+
+## 제공되는 도구
 
 - `search_company`: 회사명/티커로 CIK 검색
 - `get_company_filings`: CIK로 최근 공시 목록(10-K, 10-Q, 8-K, 20-F 등) 조회
 - `get_company_facts`: CIK로 XBRL 재무데이터(매출, 순이익 등) 조회
 - `get_filing_section`: 10-K/20-F/8-K 원문에서 특정 섹션(지분구조, 위험요소 등)만 추출.
   keyword 없이 호출하면 문서 목차(Item 목록)를 먼저 보여줍니다.
-- `get_insider_transactions`: Form 4(임원·주요주주 지분변동보고) 구조화 조회
+- `get_insider_transactions`: Form 4(임원·주요주주 지분변동보고)를 거래마다 한 줄씩 조회
   (거래일, 거래유형, 수량, 단가, 거래후 보유량)
 - `full_text_search`: 키워드로 SEC 전체 공시 통합검색 (DART 공시검색과 유사, 회사명 없이도 검색 가능)
 - `get_major_shareholders`: 13D/13G(5% 이상 주요주주 보고) 목록 및 표지 원문 발췌 조회
